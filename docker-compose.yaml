@@ -1,0 +1,154 @@
+version: '3.8'
+services:
+  wordpress:
+    image: wordpress:${WORDPRESS_TAG:-6.8.2-php8.3-apache}
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT:-80}:80"
+    environment:
+      WORDPRESS_DB_HOST: ${DB_HOST:?Set DB_HOST}
+      WORDPRESS_DB_NAME: ${DB_NAME:?Set DB_NAME}
+      WORDPRESS_DB_USER: ${DB_USER:?Set DB_USER}
+      WORDPRESS_DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD}
+      WORDPRESS_TABLE_PREFIX: ${WP_TABLE_PREFIX:-wp_}
+      WORDPRESS_DEBUG: ${WP_DEBUG:-0}
+      PHP_UPLOAD_MAX_FILESIZE: ${PHP_UPLOAD_MAX_FILESIZE:-250M}
+      PHP_POST_MAX_SIZE: ${PHP_POST_MAX_SIZE:-250M}
+      PHP_MEMORY_LIMIT: ${PHP_MEMORY_LIMIT:-512M}
+      PHP_MAX_EXECUTION_TIME: ${PHP_MAX_EXECUTION_TIME:-300}
+      WORDPRESS_CONFIG_EXTRA: |
+        define('FS_METHOD', 'direct');
+        define('DISALLOW_FILE_EDIT', true);
+        if (getenv('REDIS_ENABLED') === 'true') {
+          define('WP_CACHE', true);
+          define('WP_REDIS_HOST', getenv('REDIS_HOST') ?: 'redis');
+          define('WP_REDIS_PORT', (int) (getenv('REDIS_PORT') ?: 6379));
+          define('WP_REDIS_SCHEME', getenv('REDIS_SCHEME') ?: 'tcp');
+          if (getenv('REDIS_USERNAME')) {
+            define('WP_REDIS_USERNAME', getenv('REDIS_USERNAME'));
+          }
+          if (getenv('REDIS_PASSWORD')) {
+            define('WP_REDIS_PASSWORD', getenv('REDIS_PASSWORD'));
+          }
+        }
+    volumes:
+      - wordpress_data:/var/www/html
+      - wordpress_content:/var/www/html/wp-content
+    command: >
+      sh -lc "
+      cat > /usr/local/etc/php/conf.d/uploads.ini <<EOF
+      upload_max_filesize=$$PHP_UPLOAD_MAX_FILESIZE
+      post_max_size=$$PHP_POST_MAX_SIZE
+      memory_limit=$$PHP_MEMORY_LIMIT
+      max_execution_time=$$PHP_MAX_EXECUTION_TIME
+      max_input_time=$$PHP_MAX_EXECUTION_TIME
+      EOF
+      &&
+      mkdir -p /var/www/html/wp-content &&
+      chown -R www-data:www-data /var/www/html/wp-content &&
+      find /var/www/html/wp-content -type d -exec chmod 775 {} \; &&
+      find /var/www/html/wp-content -type f -exec chmod 664 {} \; &&
+      exec docker-entrypoint.sh apache2-foreground
+      "
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost/wp-login.php || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+    depends_on:
+      - redis
+
+  redis:
+    image: redis:7-alpine
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+    command: >
+      sh -lc "
+      if [ -n \"$$REDIS_PASSWORD\" ]; then
+        exec redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\";
+      else
+        exec redis-server --appendonly yes;
+      fi
+      "
+    restart: unless-stopped
+    volumes:
+      - redis_data:/data
+
+  wp_bootstrap:
+    image: wordpress:cli-php8.3
+    depends_on:
+      - wordpress
+    restart: on-failure
+    user: "33:33"
+    environment:
+      DB_HOST: ${DB_HOST:?Set DB_HOST}
+      DB_NAME: ${DB_NAME:?Set DB_NAME}
+      DB_USER: ${DB_USER:?Set DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD}
+      WP_URL: ${WP_URL:?Set WP_URL}
+      WP_TITLE: ${WP_TITLE:-WordPress Site}
+      WP_ADMIN_USER: ${WP_ADMIN_USER:?Set WP_ADMIN_USER}
+      WP_ADMIN_PASSWORD: ${WP_ADMIN_PASSWORD:?Set WP_ADMIN_PASSWORD}
+      WP_ADMIN_EMAIL: ${WP_ADMIN_EMAIL:?Set WP_ADMIN_EMAIL}
+      WP_LOCALE: ${WP_LOCALE:-pt_BR}
+      WP_PLUGINS: ${WP_PLUGINS:-redis-cache}
+      WP_SKIP_INSTALL: ${WP_SKIP_INSTALL:-false}
+      REDIS_ENABLED: ${REDIS_ENABLED:-true}
+      REDIS_HOST: ${REDIS_HOST:-redis}
+      REDIS_PORT: ${REDIS_PORT:-6379}
+      REDIS_SCHEME: ${REDIS_SCHEME:-tcp}
+      REDIS_USERNAME: ${REDIS_USERNAME:-}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+    volumes:
+      - wordpress_data:/var/www/html
+      - wordpress_content:/var/www/html/wp-content
+    entrypoint: ["/bin/sh", "-lc"]
+    command: >
+      "
+      set -eu;
+      cd /var/www/html;
+      attempts=0;
+      until [ -f /var/www/html/wp-config.php ] || [ $$attempts -ge 40 ]; do
+        attempts=$$((attempts+1));
+        echo \"[wp_bootstrap] waiting wp-config.php... ($$attempts/40)\";
+        sleep 3;
+      done;
+      if [ ! -f /var/www/html/wp-config.php ]; then
+        echo '[wp_bootstrap] wp-config.php not found, creating with env vars';
+        wp config create --allow-root --skip-check --dbname=\"$$DB_NAME\" --dbuser=\"$$DB_USER\" --dbpass=\"$$DB_PASSWORD\" --dbhost=\"$$DB_HOST\";
+      fi;
+      attempts=0;
+      until wp db check --allow-root >/dev/null 2>&1 || [ $$attempts -ge 40 ]; do
+        attempts=$$((attempts+1));
+        echo \"[wp_bootstrap] waiting database... ($$attempts/40)\";
+        sleep 3;
+      done;
+      wp db check --allow-root >/dev/null 2>&1 || { echo '[wp_bootstrap] database unreachable'; exit 1; };
+      if [ \"$$WP_SKIP_INSTALL\" = \"true\" ]; then
+        echo '[wp_bootstrap] WP_SKIP_INSTALL=true, skipping wp core install';
+      elif ! wp core is-installed --allow-root >/dev/null 2>&1; then
+        echo '[wp_bootstrap] running first install';
+        wp core install --allow-root --url=\"$$WP_URL\" --title=\"$$WP_TITLE\" --admin_user=\"$$WP_ADMIN_USER\" --admin_password=\"$$WP_ADMIN_PASSWORD\" --admin_email=\"$$WP_ADMIN_EMAIL\";
+        wp language core install \"$$WP_LOCALE\" --allow-root || true;
+        wp site switch-language \"$$WP_LOCALE\" --allow-root || true;
+        wp rewrite structure '/%postname%/' --allow-root || true;
+        wp rewrite flush --hard --allow-root || true;
+      fi;
+      if [ -n \"$$WP_PLUGINS\" ]; then
+        echo \"$$WP_PLUGINS\" | tr ',' '\n' | while IFS= read -r plugin; do
+          plugin=$$(echo \"$$plugin\" | xargs);
+          [ -z \"$$plugin\" ] && continue;
+          wp plugin install \"$$plugin\" --activate --allow-root || true;
+        done;
+      fi;
+      if [ \"$$REDIS_ENABLED\" = \"true\" ]; then
+        wp plugin is-installed redis-cache --allow-root || wp plugin install redis-cache --activate --allow-root || true;
+        wp redis enable --allow-root || true;
+      fi;
+      echo '[wp_bootstrap] done';
+      "
+
+volumes:
+  wordpress_data:
+  wordpress_content:
+  redis_data:
